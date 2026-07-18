@@ -1,12 +1,12 @@
 import argparse
+import json
 import os
-import subprocess
 import pprint
-import re
-import yaml
-import signal
+import subprocess
 import time
-import atexit
+import wave
+
+import yaml
 
 """
 Example of YAML input:
@@ -14,58 +14,42 @@ Example of YAML input:
 -
   - 'england_englishness'
   - '53:44'
-- 
+-
   - 'op_barbarossa'
   - '54:58'
-- 
+-
   - 'biggest_qs_1'
   - '56:42'
-- 
+-
   - 'biggest_qs_2'
   - '59:56'
-- 
+-
   - 'agatha_christie'
   - '53:13'
-- 
+-
   - 'how_pms_fall'
   - '1:05:39'
-- 
+-
   - 'first_fascist'
   - '59:50'
-- 
+-
   - 'watergate_1'
   - '45:17'
-- 
+-
   - 'watergate_2'
   - '48:02'
 ...
 """
 
-state = {
-    'node_id':     None,
-    'node_serial': None,
-    'vol_orig_pc': None,
-}
+SAMPLE_RATE = 48000          # pw-record resamples to this; N seconds == N*SAMPLE_RATE samples
+LOUDNORM_TARGET_LUFS = -12   # EBU R128 integrated-loudness target; less negative == louder
+LOUDNORM_PEAK_DBTP = -1.0    # true-peak ceiling; 1 dB below full scale avoids post-encode clipping
 
-def set_volume(tgt):
-    if state['node_id'] is None:
-        raise ValueError('node_id is None, cannot set volume.')
-    subprocess.check_call(
-        f'wpctl set-volume {state["node_id"]} {tgt}%',
-        shell=True, executable='/usr/bin/zsh'
+def zsh(cmd: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, shell=True, executable='/usr/bin/zsh', text=True,
+        check=check, capture_output=capture,
     )
-
-def exit_gracefully(signum=None, frame=None):
-    if state['vol_orig_pc'] is not None:
-        print(f'\nSignal {signum} received. Restoring volume to {state["vol_orig_pc"]}%...')
-        try:
-            set_volume(state['vol_orig_pc'])
-        except Exception as e:
-            print(f'Failed to restore volume: {e}')
-
-atexit.register(exit_gracefully)
-signal.signal(signal.SIGINT,  exit_gracefully)
-signal.signal(signal.SIGTERM, exit_gracefully)
 
 def get_time_in_seconds(time_str: str) -> int:
     time_str_split = time_str.split(':')
@@ -84,105 +68,129 @@ def get_time_in_seconds(time_str: str) -> int:
         )
     raise ValueError
 
-def parse_serial_id(pw_cli_output: str) -> int:
-    re_nodeinfo_begin = re.compile(r'id ([0-9]+), type .*')
-    re_serial         = re.compile(r'object.serial = "([0-9]+)"')
-    re_media_class    = re.compile(r'media\.class = "Audio/Sink"')
-    re_node_desc      = re.compile(r'node\.description = ".*HD Audio Controller Analog Stereo"')
-    state['node_id']     = None
-    state['node_serial'] = None
-    media_class_matches  = False
-    node_desc_matches    = False
-    for line_raw in pw_cli_output.split('\n'):
-        line = line_raw.strip()
-        match_nodeinfo_begin = re_nodeinfo_begin.match(line)
-        if match_nodeinfo_begin:
-            state['node_id'] = int(match_nodeinfo_begin.group(1))
-            state['node_serial'] = None
-            media_class_matches  = False
-            node_desc_matches    = False
-            continue
-        match_serial = re_serial.match(line)
-        if match_serial:
-            state['node_serial'] = int(match_serial.group(1))
-        if not media_class_matches:
-            if re_media_class.match(line):
-                media_class_matches = True
-        if not node_desc_matches:
-            if re_node_desc.match(line):
-                node_desc_matches = True
-        if media_class_matches and node_desc_matches and (state['node_serial'] is not None):
-            break
-    if (state['node_id'] is None) or (state['node_serial'] is None):
-        raise ValueError('ERROR: Unable to find audio node ID.')
-    print(f'Found node_id: {state["node_id"]}, node_serial: {state["node_serial"]}')
+def parse_tracks(tracks) -> list[tuple[str, int]]:
+    """Validate the YAML and resolve each duration to seconds, before any recording starts."""
+    parsed = []
+    for track_info in tracks:
+        if not (len(track_info) == 2):
+            print('Malformed input:')
+            pprint.pp(track_info)
+            raise ValueError
+        title, time_str = track_info
+        parsed.append((title, get_time_in_seconds(time_str)))
+    return parsed
 
-def parse_vol_output_pc(vol_output: str) -> int:
-    re_match = re.match(r'Volume: (.*)', vol_output)
-    if re_match is None:
-        raise ValueError(f'Unable to parse vol_output: {vol_output}')
-    return max(0, min(100, round(100.*float(re_match.group(1)))))
+def assert_recording_complete(path: str, expected_frames: int) -> None:
+    """Verify the session WAV is intact and the expected length before it is split.
+
+    encode_all slices this one file by time offset, so a short or missing recording (e.g.
+    the sink suspended partway through) would send the later tracks' -ss offsets past the
+    end of the file and silently emit empty or truncated MP3s. Opening the file also fails
+    here on a missing/corrupt WAV, which is the same "can't split this" condition.
+    """
+    n_frames = 0
+    try:
+        with wave.open(path, 'rb') as wav:
+            n_frames = wav.getnframes()
+    except (FileNotFoundError, wave.Error, EOFError) as e:
+        raise RuntimeError(f'No valid session WAV at {path}: {e}')
+    if n_frames < expected_frames:
+        raise RuntimeError(
+            f'Session WAV at {path} is short: {n_frames} frames < {expected_frames} expected.'
+        )
+
+def countdown() -> None:
+    print('Starting sequence...')
+    zsh('notify-send Get ready...')
+    for i in range(5):
+        time.sleep(1.)
+        zsh(f'notify-send {5-i}...')
+    time.sleep(1.)
+    zsh('notify-send Starting!')
+
+def record_continuous(total_seconds: int, wav_path: str) -> None:
+    # stream.capture.sink=true binds to the default sink's monitor (its output); targeting
+    # the "<sink>.monitor" name instead silently falls back to the mic. Stopping by fixed
+    # sample count (not killing) lets pw-record finalize the WAV header; it exits nonzero on
+    # this stop, hence check=False.
+    zsh(
+        f'pw-record --rate {SAMPLE_RATE} -n {total_seconds*SAMPLE_RATE} '
+        f'-P stream.capture.sink=true {wav_path}',
+        check=False,
+    )
+
+def measure_loudnorm(full_wav: str, start_s: int, dur_s: int) -> dict:
+    """First loudnorm pass: measure a segment's loudness.
+
+    Two passes (measure, then apply as a single linear gain) are used instead of one-pass
+    loudnorm because one-pass is dynamic (time-varying gain, i.e. compression); the linear
+    second pass is more faithful and reproducible.
+    """
+    result = zsh(
+        f'ffmpeg -hide_banner -nostats -ss {start_s} -t {dur_s} -i {full_wav} '
+        f'-af loudnorm=I={LOUDNORM_TARGET_LUFS}:TP={LOUDNORM_PEAK_DBTP}:print_format=json '
+        f'-f null -',
+        capture=True,
+    )
+    text = result.stderr
+    return json.loads(text[text.index('{'):text.rindex('}') + 1])
+
+def encode_track(full_wav: str, start_s: int, dur_s: int, out_mp3: str, measured: dict) -> None:
+    """Second loudnorm pass + MP3 encode of one [start_s, start_s+dur_s) segment.
+
+    linear=true applies a single gain to hit the target from the measured values. The output
+    -ar is explicit because loudnorm runs its true-peak stage at 192 kHz, which libmp3lame
+    can't take; without it the encode would fail or silently resample.
+    """
+    loudnorm = (
+        f'loudnorm=I={LOUDNORM_TARGET_LUFS}:TP={LOUDNORM_PEAK_DBTP}:linear=true'
+        f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
+        f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}"
+        f":offset={measured['target_offset']}"
+    )
+    zsh(
+        f'ffmpeg -hide_banner -y -ss {start_s} -t {dur_s} -i {full_wav} '
+        f'-af {loudnorm} -ar {SAMPLE_RATE} '
+        f'-codec:a libmp3lame -q:a 0 -joint_stereo 1 -id3v2_version 3 {out_mp3}',
+    )
+
+def encode_all(parsed: list[tuple[str, int]], full_wav: str, out_dir: str, idx_min: int) -> None:
+    start_s = 0
+    for i, (title, dur_s) in enumerate(parsed):
+        out_mp3 = f'{out_dir}/{(i+idx_min):04}_{title}.mp3'
+        print(f'Track {i+idx_min:04} {title}: [{start_s}, {start_s+dur_s}) s -> {out_mp3}')
+        measured = measure_loudnorm(full_wav, start_s, dur_s)
+        encode_track(full_wav, start_s, dur_s, out_mp3, measured)
+        start_s += dur_s
 
 def main(args):
     os.makedirs(args.out_dir, exist_ok=True)
     tracks = None
     with open(args.tracks_yaml, 'r') as tracks_yaml_file_obj:
         tracks = yaml.safe_load(tracks_yaml_file_obj)
-
     pprint.pp(tracks)
+    parsed = parse_tracks(tracks)
+    total_seconds = sum(dur_s for _, dur_s in parsed)
 
-    # find ID of audio sink
-    pw_cli_output = subprocess.check_output(
-        'pw-cli list-objects Node',
-        shell=True, executable='/usr/bin/zsh', text=True,
-    )
-    parse_serial_id(pw_cli_output)
-    print(f'Found audio serial number: {state["node_serial"]}')
+    # No volume handling: the sink monitor is pre-volume, so the sink's level has no effect
+    # on the recording (you might otherwise expect to crank it to full scale).
+    sink_name = zsh('pactl get-default-sink', capture=True).stdout.strip()
+    print(f'Recording from default sink: {sink_name} ({total_seconds} s total)')
 
-    # get current volume level
-    vol_output = subprocess.check_output(
-        f'wpctl get-volume {state["node_id"]}',
-        shell=True, executable='/usr/bin/zsh', text=True,
-    )
-    state['vol_orig_pc'] = parse_vol_output_pc(vol_output)
-    # set volume to 100%
-    set_volume(100)
+    countdown()
 
-    subprocess.check_call(
-        'notify-send Get ready...',
-        shell=True, executable='/usr/bin/zsh',
-    )
-    for i in range(5):
-        time.sleep(1.)
-        subprocess.check_call(
-            f'notify-send {5-i}...',
-            shell=True, executable='/usr/bin/zsh',
-        )
-    time.sleep(1.)
-    subprocess.check_call(
-        'notify-send Starting!',
-        shell=True, executable='/usr/bin/zsh',
-    )
+    # Record the whole session in one continuous stream, then split by sample offset. A
+    # per-track pw-record would restart each track, dropping ~20 ms at every boundary and
+    # letting the capture drift behind a continuous source; one stream avoids both.
+    full_wav = f'{args.out_dir}/__session.wav'
+    print('Recording...')
+    record_continuous(total_seconds, full_wav)
+    assert_recording_complete(full_wav, expected_frames=total_seconds*SAMPLE_RATE)
 
-    for i, track_info in enumerate(tracks):
-        if not(len(track_info) == 2):
-            print('Malformed input:')
-            pprint.pp(track_info)
-            raise ValueError
-        title, time_str = track_info
-        time_in_seconds = get_time_in_seconds(time_str)
-        print(f'Saving track with title {title}, time in seconds: {time_in_seconds}')
-        try:
-            subprocess.check_call(
-                f'pw-record --target "{state["node_serial"]}" {args.out_dir}/{(i+args.idx_min):04}_{title}.wav',
-                shell=True,
-                executable='/usr/bin/zsh',
-                timeout=time_in_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            # always should end here
-            pass
-    set_volume(state['vol_orig_pc'])
+    print('Splitting, normalizing, and encoding to mp3...')
+    encode_all(parsed, full_wav, args.out_dir, args.idx_min)
+
+    os.remove(full_wav)
     print('All Done.')
 
 if __name__ == '__main__':
