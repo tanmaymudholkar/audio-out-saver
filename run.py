@@ -4,7 +4,6 @@ import os
 import pprint
 import subprocess
 import time
-import wave
 
 import yaml
 
@@ -80,23 +79,38 @@ def parse_tracks(tracks) -> list[tuple[str, int]]:
         parsed.append((title, get_time_in_seconds(time_str)))
     return parsed
 
-def assert_recording_complete(path: str, expected_frames: int) -> None:
-    """Verify the session WAV is intact and the expected length before it is split.
+def probe_duration_seconds(path: str) -> float:
+    """Duration in seconds that ffmpeg will actually read from `path`, via ffprobe.
+
+    Used instead of the stdlib wave module: wave reads WAV's 32-bit size fields literally,
+    so a session past WAV's ~4 GiB / ~6 h ceiling (whose header fields saturate at
+    0xFFFFFFFF) is reported as truncated even when complete. ffprobe goes through the same
+    libavformat demuxer the encode step uses — which treats the saturated size as
+    read-to-EOF — so it measures the length that is actually sliceable, header regardless.
+    """
+    result = zsh(
+        f'ffprobe -v error -show_entries format=duration '
+        f'-of default=noprint_wrappers=1:nokey=1 {path}',
+        check=False, capture=True,
+    )
+    text = result.stdout.strip()
+    if result.returncode != 0 or text == '' or text == 'N/A':
+        raise RuntimeError(f'No valid session recording at {path}: {result.stderr.strip()}')
+    return float(text)
+
+def assert_recording_complete(path: str, expected_seconds: int) -> None:
+    """Verify the session recording is intact and long enough before it is split.
 
     encode_all slices this one file by time offset, so a short or missing recording (e.g.
     the sink suspended partway through) would send the later tracks' -ss offsets past the
-    end of the file and silently emit empty or truncated MP3s. Opening the file also fails
-    here on a missing/corrupt WAV, which is the same "can't split this" condition.
+    end of the file and silently emit empty or truncated MP3s.
     """
-    n_frames = 0
-    try:
-        with wave.open(path, 'rb') as wav:
-            n_frames = wav.getnframes()
-    except (FileNotFoundError, wave.Error, EOFError) as e:
-        raise RuntimeError(f'No valid session WAV at {path}: {e}')
-    if n_frames < expected_frames:
+    duration = probe_duration_seconds(path)
+    # Tolerance absorbs float rounding in ffprobe's duration vs. the exact integer sample
+    # count recorded; a genuinely short (e.g. suspended) recording falls short by far more.
+    if duration < expected_seconds - 1.0:
         raise RuntimeError(
-            f'Session WAV at {path} is short: {n_frames} frames < {expected_frames} expected.'
+            f'Session recording at {path} is short: {duration:.1f} s < {expected_seconds} s expected.'
         )
 
 def countdown() -> None:
@@ -185,7 +199,7 @@ def main(args):
     full_wav = f'{args.out_dir}/__session.wav'
     print('Recording...')
     record_continuous(total_seconds, full_wav)
-    assert_recording_complete(full_wav, expected_frames=total_seconds*SAMPLE_RATE)
+    assert_recording_complete(full_wav, expected_seconds=total_seconds)
 
     print('Splitting, normalizing, and encoding to mp3...')
     encode_all(parsed, full_wav, args.out_dir, args.idx_min)
