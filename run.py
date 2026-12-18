@@ -40,9 +40,9 @@ Example of YAML input:
 ...
 """
 
-SAMPLE_RATE = 48000          # pw-record resamples to this; N seconds == N*SAMPLE_RATE samples
-LOUDNORM_TARGET_LUFS = -12   # EBU R128 integrated-loudness target; less negative == louder
-LOUDNORM_PEAK_DBTP = -1.0    # true-peak ceiling; 1 dB below full scale avoids post-encode clipping
+SAMPLE_RATE = 48000          # pw-record resamples to this, so N seconds = N*SAMPLE_RATE samples
+LOUDNORM_TARGET_LUFS = -12   # the EBU R128 integrated-loudness target; less negative == louder
+LOUDNORM_PEAK_DBTP = -1.0    # the true-peak ceiling; 1 dB of headroom prevents post-encode clipping
 
 def zsh(cmd: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -82,11 +82,9 @@ def parse_tracks(tracks) -> list[tuple[str, int]]:
 def probe_duration_seconds(path: str) -> float:
     """Duration in seconds that ffmpeg will actually read from `path`, via ffprobe.
 
-    Used instead of the stdlib wave module: wave reads WAV's 32-bit size fields literally,
-    so a session past WAV's ~4 GiB / ~6 h ceiling (whose header fields saturate at
-    0xFFFFFFFF) is reported as truncated even when complete. ffprobe goes through the same
-    libavformat demuxer the encode step uses — which treats the saturated size as
-    read-to-EOF — so it measures the length that is actually sliceable, header regardless.
+    ffprobe goes through the same libavformat demuxer that the encode step uses, which treats a
+    32-bit WAV size field saturated at 0xFFFFFFFF (a session past WAV's ~4 GiB / ~6 h ceiling) as
+    read-to-EOF, so it measures the length that is actually sliceable, whatever the header says.
     """
     result = zsh(
         f'ffprobe -v error -show_entries format=duration '
@@ -106,8 +104,8 @@ def assert_recording_complete(path: str, expected_seconds: int) -> None:
     end of the file and silently emit empty or truncated MP3s.
     """
     duration = probe_duration_seconds(path)
-    # Tolerance absorbs float rounding in ffprobe's duration vs. the exact integer sample
-    # count recorded; a genuinely short (e.g. suspended) recording falls short by far more.
+    # The tolerance absorbs float rounding in the duration from ffprobe against the exact integer
+    # sample count recorded; a genuinely short (e.g. suspended) recording falls short by far more.
     if duration < expected_seconds - 1.0:
         raise RuntimeError(
             f'Session recording at {path} is short: {duration:.1f} s < {expected_seconds} s expected.'
@@ -123,10 +121,9 @@ def countdown() -> None:
     zsh('notify-send Starting!')
 
 def record_continuous(total_seconds: int, wav_path: str) -> None:
-    # stream.capture.sink=true binds to the default sink's monitor (its output); targeting
-    # the "<sink>.monitor" name instead silently falls back to the mic. Stopping by fixed
-    # sample count (not killing) lets pw-record finalize the WAV header; it exits nonzero on
-    # this stop, hence check=False.
+    # stream.capture.sink=true binds to the monitor (the output) of the default sink. Stopping at a
+    # fixed sample count lets pw-record finalize the WAV header; it exits nonzero on this stop,
+    # hence check=False.
     zsh(
         f'pw-record --rate {SAMPLE_RATE} -n {total_seconds*SAMPLE_RATE} '
         f'-P stream.capture.sink=true {wav_path}',
@@ -136,9 +133,8 @@ def record_continuous(total_seconds: int, wav_path: str) -> None:
 def measure_loudnorm(full_wav: str, start_s: int, dur_s: int) -> dict:
     """First loudnorm pass: measure a segment's loudness.
 
-    Two passes (measure, then apply as a single linear gain) are used instead of one-pass
-    loudnorm because one-pass is dynamic (time-varying gain, i.e. compression); the linear
-    second pass is more faithful and reproducible.
+    Measuring first lets the second pass apply one linear gain to the whole segment, which keeps
+    the result faithful to the source and reproducible.
     """
     result = zsh(
         f'ffmpeg -hide_banner -nostats -ss {start_s} -t {dur_s} -i {full_wav} '
@@ -186,16 +182,15 @@ def main(args):
     parsed = parse_tracks(tracks)
     total_seconds = sum(dur_s for _, dur_s in parsed)
 
-    # No volume handling: the sink monitor is pre-volume, so the sink's level has no effect
-    # on the recording (you might otherwise expect to crank it to full scale).
+    # The sink monitor is pre-volume, so the level of the sink has no effect on the recording.
     sink_name = zsh('pactl get-default-sink', capture=True).stdout.strip()
     print(f'Recording from default sink: {sink_name} ({total_seconds} s total)')
 
     countdown()
 
-    # Record the whole session in one continuous stream, then split by sample offset. A
-    # per-track pw-record would restart each track, dropping ~20 ms at every boundary and
-    # letting the capture drift behind a continuous source; one stream avoids both.
+    # Record the whole session in one continuous stream, then split it by sample offset, so that no
+    # track boundary drops audio (~20 ms per restart of pw-record) and the capture cannot drift
+    # behind a continuous source.
     full_wav = f'{args.out_dir}/__session.wav'
     print('Recording...')
     record_continuous(total_seconds, full_wav)
